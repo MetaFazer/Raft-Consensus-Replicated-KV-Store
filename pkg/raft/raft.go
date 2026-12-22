@@ -613,3 +613,250 @@ func (rf *Raft) dispatchElection(term, lastIdx, lastTerm int, peers []int, neede
 		}(peer, args)
 	}
 }
+
+func (rf *Raft) applier() {
+	defer rf.wg.Done()
+	for {
+		rf.mu.Lock()
+		for !rf.killed() && rf.lastApplied >= rf.commitIndex {
+			rf.applyCond.Wait()
+		}
+		if rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
+
+		// Collect a batch of newly committed entries under lock, then deliver
+		// on applyCh without holding mu.
+		msgs := make([]ApplyMsg, 0, rf.commitIndex-rf.lastApplied)
+		for rf.lastApplied < rf.commitIndex {
+			next := rf.lastApplied + 1
+			if next >= len(rf.log) {
+				break
+			}
+			e := rf.log[next]
+			cmd := make([]byte, len(e.Command))
+			copy(cmd, e.Command)
+			msgs = append(msgs, ApplyMsg{
+				CommandValid: true,
+				Command:      cmd,
+				CommandIndex: e.Index,
+				CommandTerm:  e.Term,
+			})
+			rf.lastApplied = next
+		}
+		rf.mu.Unlock()
+
+		if rf.applyCh == nil {
+			continue
+		}
+		for _, msg := range msgs {
+			select {
+			case rf.applyCh <- msg:
+			case <-rf.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (rf *Raft) becomeLeaderLocked() {
+	if rf.state != Candidate {
+		return
+	}
+	rf.state = Leader
+	rf.leaderID = rf.id
+	lastIdx, _ := rf.lastLogLocked()
+	rf.nextIndex = make(map[int]int, len(rf.peers))
+	rf.matchIndex = make(map[int]int, len(rf.peers))
+	for _, p := range rf.peers {
+		rf.nextIndex[p] = lastIdx + 1
+		rf.matchIndex[p] = 0
+	}
+	term := rf.currentTerm
+	debugLog(term, rf.id, rf.state.String(), "became leader (lastLog=%d)", lastIdx)
+
+	rf.wg.Add(1)
+	go rf.replicationLoop(term)
+}
+
+func (rf *Raft) replicationLoop(term int) {
+	defer rf.wg.Done()
+	timer := time.NewTimer(HeartbeatInterval)
+	defer timer.Stop()
+
+	for {
+		rf.mu.Lock()
+		if rf.killed() || rf.state != Leader || rf.currentTerm != term {
+			rf.mu.Unlock()
+			return
+		}
+		rf.broadcastAppendEntriesLocked(term)
+		rf.mu.Unlock()
+
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(HeartbeatInterval)
+
+		select {
+		case <-rf.ctx.Done():
+			return
+		case <-rf.replicateCh:
+		case <-timer.C:
+		}
+	}
+}
+
+func (rf *Raft) broadcastAppendEntriesLocked(term int) {
+	for _, peer := range rf.peers {
+		rf.sendAppendEntriesToPeerLocked(peer, term)
+	}
+}
+
+func (rf *Raft) sendAppendEntriesToPeerLocked(peer int, term int) {
+	nextIdx := rf.nextIndex[peer]
+	if nextIdx < 1 {
+		nextIdx = 1
+	}
+	if nextIdx > len(rf.log) {
+		nextIdx = len(rf.log)
+	}
+	prevIdx := nextIdx - 1
+	prevTerm := rf.log[prevIdx].Term
+
+	var entries []LogEntry
+	if nextIdx < len(rf.log) {
+		entries = make([]LogEntry, len(rf.log)-nextIdx)
+		for i, e := range rf.log[nextIdx:] {
+			entries[i] = cloneEntry(e)
+		}
+	}
+
+	req := &AppendEntriesArgs{
+		Term:         term,
+		LeaderID:     rf.id,
+		PrevLogIndex: prevIdx,
+		PrevLogTerm:  prevTerm,
+		Entries:      entries,
+		LeaderCommit: rf.commitIndex,
+	}
+
+	rf.wg.Add(1)
+	go func(p int, args *AppendEntriesArgs) {
+		defer rf.wg.Done()
+		ctx, cancel := context.WithTimeout(rf.ctx, RPCTimeout)
+		defer cancel()
+
+		var reply AppendEntriesReply
+		ok := rf.transport.SendAppendEntries(ctx, p, args, &reply)
+		if !ok {
+			return
+		}
+
+		var pending pendingPersist
+		rf.mu.Lock()
+		if rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
+		if reply.Term > rf.currentTerm {
+			if rf.stepDownLocked(reply.Term) {
+				pending = rf.snapshotPersistLocked()
+			}
+			rf.mu.Unlock()
+			rf.flushPersist(pending)
+			return
+		}
+		// Stale reply protection.
+		if rf.state != Leader || rf.currentTerm != args.Term {
+			rf.mu.Unlock()
+			return
+		}
+
+		if reply.Success {
+			match := args.PrevLogIndex + len(args.Entries)
+			if match > rf.matchIndex[p] {
+				rf.matchIndex[p] = match
+			}
+			if match+1 > rf.nextIndex[p] {
+				rf.nextIndex[p] = match + 1
+			}
+			rf.advanceCommitIndexLocked()
+			rf.mu.Unlock()
+			return
+		}
+
+		// Ignore stale rejections for entries already known to match.
+		if args.PrevLogIndex < rf.matchIndex[p] {
+			rf.mu.Unlock()
+			return
+		}
+
+		newNext := rf.computeBackupNextIndexLocked(args.PrevLogIndex, &reply)
+		if newNext < rf.matchIndex[p]+1 {
+			newNext = rf.matchIndex[p] + 1
+		}
+		if newNext < 1 {
+			newNext = 1
+		}
+		if newNext > len(rf.log) {
+			newNext = len(rf.log)
+		}
+		if newNext < rf.nextIndex[p] {
+			rf.nextIndex[p] = newNext
+			// Retry immediately on an actual rejection reply so lagging/conflicting
+			// followers catch up quickly without waiting for the next heartbeat tick.
+			rf.sendAppendEntriesToPeerLocked(p, args.Term)
+		}
+		rf.mu.Unlock()
+	}(peer, req)
+}
+
+func (rf *Raft) computeBackupNextIndexLocked(prevLogIndex int, reply *AppendEntriesReply) int {
+	if rf.disableFastBackup {
+		return prevLogIndex
+	}
+	// Case 3: follower's log is shorter than PrevLogIndex.
+	if reply.XTerm == -1 {
+		return reply.XLen
+	}
+	// Case 2: leader has XTerm -> jump past leader's last entry of XTerm.
+	for i := len(rf.log) - 1; i >= 1; i-- {
+		if rf.log[i].Term == reply.XTerm {
+			return i + 1
+		}
+		if rf.log[i].Term < reply.XTerm {
+			break
+		}
+	}
+	// Case 1: leader does not have XTerm -> jump to follower's first index of XTerm.
+	return reply.XIndex
+}
+
+// advanceCommitIndexLocked enforces Raft's Figure 8 safety rule: only entries
+// from the leader's currentTerm may be committed directly by counting replicas.
+func (rf *Raft) advanceCommitIndexLocked() {
+	lastIdx, _ := rf.lastLogLocked()
+	needed := rf.allPeers/2 + 1
+	for n := lastIdx; n > rf.commitIndex; n-- {
+		if rf.log[n].Term != rf.currentTerm {
+			continue
+		}
+		count := 1 // leader itself
+		for _, p := range rf.peers {
+			if rf.matchIndex[p] >= n {
+				count++
+			}
+		}
+		if count >= needed {
+			rf.commitIndex = n
+			debugLog(rf.currentTerm, rf.id, rf.state.String(), "committed up to index %d", n)
+			rf.applyCond.Signal()
+			break
+		}
+	}
+}
