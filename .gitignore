@@ -1,0 +1,26 @@
+# Local docs / interview guide
+*.pdf
+
+# Binaries and build artifacts
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local Raft runtime state and temp files
+data/
+raft_state*.json
+raft_state_*.tmp
+*.tmp
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
