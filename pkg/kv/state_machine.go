@@ -51,3 +51,71 @@ func DecodeCommand(data []byte) (Command, error) {
 	err := json.Unmarshal(data, &cmd)
 	return cmd, err
 }
+
+// StateMachine is a deterministic in-memory KV map with per-client write
+// deduplication (at-most-once execution for retried writes).
+type StateMachine struct {
+	data       map[string]string
+	lastSeq    map[int64]int64
+	lastResult map[int64]OpResult
+}
+
+// NewStateMachine constructs an empty KV StateMachine.
+func NewStateMachine() *StateMachine {
+	return &StateMachine{
+		data:       make(map[string]string),
+		lastSeq:    make(map[int64]int64),
+		lastResult: make(map[int64]OpResult),
+	}
+}
+
+// Apply executes cmd deterministically. All writes with (ClientID, SeqNum)
+// already observed are deduplicated and return the cached result without
+// re-mutating state.
+func (sm *StateMachine) Apply(cmd Command) OpResult {
+	if cmd.Type == OpGet {
+		v, ok := sm.data[cmd.Key]
+		if !ok {
+			return OpResult{Err: ErrNotFound}
+		}
+		return OpResult{Err: ErrOK, Value: v}
+	}
+
+	// Write deduplication check for Put / Delete.
+	if cmd.ClientID != 0 && cmd.SeqNum > 0 {
+		if prevSeq, ok := sm.lastSeq[cmd.ClientID]; ok && cmd.SeqNum <= prevSeq {
+			if cmd.SeqNum == prevSeq {
+				return sm.lastResult[cmd.ClientID]
+			}
+			// Stale older sequence number already superseded; do not re-apply.
+			return OpResult{Err: ErrOK}
+		}
+	}
+
+	var res OpResult
+	switch cmd.Type {
+	case OpPut:
+		sm.data[cmd.Key] = cmd.Value
+		res = OpResult{Err: ErrOK}
+	case OpDelete:
+		delete(sm.data, cmd.Key)
+		res = OpResult{Err: ErrOK}
+	default:
+		res = OpResult{Err: ErrOK}
+	}
+
+	if cmd.ClientID != 0 && cmd.SeqNum > 0 {
+		sm.lastSeq[cmd.ClientID] = cmd.SeqNum
+		sm.lastResult[cmd.ClientID] = res
+	}
+	return res
+}
+
+// Snapshot returns a defensive copy of the current KV map.
+func (sm *StateMachine) Snapshot() map[string]string {
+	out := make(map[string]string, len(sm.data))
+	for k, v := range sm.data {
+		out[k] = v
+	}
+	return out
+}
