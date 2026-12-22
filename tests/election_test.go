@@ -180,3 +180,64 @@ func TestElectionReElectionAfterDisconnect(t *testing.T) {
 		t.Logf("note: leadership moved from %d to %d after reconnect", leader2, finalLeader)
 	}
 }
+
+func TestElectionQuorumLoss(t *testing.T) {
+	tc := newTestCluster(t, 5, 303)
+	leader, _ := tc.checkOneLeader(3 * time.Second)
+
+	// Isolate 3 nodes so only 2 nodes (minority) remain connected to each other.
+	majority := make([]int, 0, 3)
+	minority := make([]int, 0, 2)
+	majority = append(majority, leader)
+	for i := 0; i < 5; i++ {
+		if i == leader {
+			continue
+		}
+		if len(majority) < 3 {
+			majority = append(majority, i)
+		} else {
+			minority = append(minority, i)
+		}
+	}
+	for _, id := range majority {
+		tc.net.Disconnect(id)
+	}
+
+	tc.checkNoLeader(1200*time.Millisecond, minority)
+
+	// Reconnect the 3 nodes -> cluster regains quorum and elects 1 leader.
+	for _, id := range majority {
+		tc.net.Reconnect(id)
+	}
+	newLeader, newTerm := tc.checkOneLeader(3 * time.Second)
+	t.Logf("recovered leader after quorum restore: S=%d term=%d", newLeader, newTerm)
+}
+
+func TestElectionHeartbeatBudgetAndStability(t *testing.T) {
+	tc := newTestCluster(t, 5, 404)
+	leader1, term1 := tc.checkOneLeader(3 * time.Second)
+
+	// Wait a beat so initial election traffic settles, then measure 3 seconds.
+	time.Sleep(200 * time.Millisecond)
+	tc.net.ResetStats()
+	time.Sleep(3 * time.Second)
+
+	stats := tc.net.Stats()
+	leader2, term2 := tc.checkOneLeader(1 * time.Second)
+	if leader2 != leader1 || term2 != term1 {
+		t.Fatalf("spurious election on healthy cluster: (%d,T=%d) -> (%d,T=%d)", leader1, term1, leader2, term2)
+	}
+
+	// 4 followers * ~11.8 heartbeats/sec * 3s ≈ 141 RPCs; cap generously at 200.
+	if stats.AppendEntriesSent == 0 {
+		t.Fatalf("expected heartbeats to be sent")
+	}
+	perPeerPerSec := float64(stats.AppendEntriesSent) / 4.0 / 3.0
+	t.Logf("heartbeat rate: %.2f AppendEntries/s/peer (total=%d)", perPeerPerSec, stats.AppendEntriesSent)
+	if perPeerPerSec > 16.0 {
+		t.Fatalf("heartbeat rate too high: %.2f/s/peer (budget <= 16/s/peer)", perPeerPerSec)
+	}
+	if stats.RequestVoteSent != 0 {
+		t.Fatalf("unexpected RequestVote RPCs on stable cluster: %d", stats.RequestVoteSent)
+	}
+}
