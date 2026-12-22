@@ -337,3 +337,88 @@ func TestPersistenceCrashLeaderMidWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistenceFigure8(t *testing.T) {
+	pc := newPersistCluster(t, 5, 2202)
+	rng := rand.New(rand.NewSource(2202))
+
+	// First commit a baseline entry.
+	if _, ok := pc.submit([]byte("fig8-init"), 5, 5*time.Second); !ok {
+		t.Fatalf("failed to commit baseline entry")
+	}
+
+	// Repeatedly submit commands while crashing/restarting random nodes
+	// to provoke rapid term changes and partial replication (Figure 8 scenario).
+	for iter := 0; iter < 15; iter++ {
+		for k := 0; k < 3; k++ {
+			for i := 0; i < pc.n; i++ {
+				if pc.nodes[i] != nil {
+					pc.nodes[i].Start([]byte(fmt.Sprintf("fig8-%d-%d", iter, k)))
+				}
+			}
+		}
+
+		// Crash up to 2 random nodes (leaving quorum of 3 alive).
+		perm := rng.Perm(pc.n)
+		crashed := perm[:2]
+		time.Sleep(time.Duration(rng.Intn(80)) * time.Millisecond)
+		for _, id := range crashed {
+			pc.crashNode(id)
+		}
+		time.Sleep(time.Duration(40+rng.Intn(120)) * time.Millisecond)
+		for _, id := range crashed {
+			pc.startNode(id)
+		}
+	}
+
+	// After chaos settles, cluster must elect a leader, commit a fresh entry,
+	// and converge identically with zero safety violations (checked in apply goroutines).
+	finalIdx, ok := pc.submit([]byte("fig8-final"), 5, 8*time.Second)
+	if !ok {
+		t.Fatalf("failed to commit fig8-final after Figure 8 stress")
+	}
+	pc.waitConverged(finalIdx+1, 5*time.Second)
+}
+
+func TestPersistenceUnreliableNetworkWithCrashes(t *testing.T) {
+	pc := newPersistCluster(t, 5, 2303)
+	pc.net.SetDropProb(0.15)
+	pc.net.SetDelay(0, 25*time.Millisecond)
+
+	rng := rand.New(rand.NewSource(2303))
+	committed := make(map[int][]byte)
+
+	for i := 1; i <= 20; i++ {
+		// Periodically crash and restart a random node under lossy/reordered network.
+		if i%5 == 0 {
+			victim := rng.Intn(pc.n)
+			pc.crashNode(victim)
+			time.Sleep(150 * time.Millisecond)
+			pc.startNode(victim)
+		}
+		cmd := []byte(fmt.Sprintf("unrel-%02d", i))
+		idx, ok := pc.submit(cmd, 3, 12*time.Second)
+		if !ok {
+			t.Fatalf("failed to commit %q under unreliable network", cmd)
+		}
+		committed[idx] = cmd
+	}
+
+	// Heal network and verify full convergence + zero lost acknowledged writes.
+	pc.net.SetDropProb(0)
+	pc.net.SetDelay(0, 0)
+	pc.net.Heal()
+
+	finalIdx, ok := pc.submit([]byte("unrel-final"), 5, 8*time.Second)
+	if !ok {
+		t.Fatalf("failed to commit final entry after healing")
+	}
+	pc.waitConverged(finalIdx+1, 6*time.Second)
+
+	snap := pc.nodes[0].LogSnapshot()
+	for idx, want := range committed {
+		if idx >= len(snap) || !bytes.Equal(snap[idx].Command, want) {
+			t.Fatalf("lost acknowledged write at idx %d: want %q", idx, want)
+		}
+	}
+}
