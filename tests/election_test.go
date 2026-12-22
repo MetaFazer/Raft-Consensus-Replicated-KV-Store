@@ -1,0 +1,125 @@
+package tests
+
+import (
+	"testing"
+	"time"
+
+	"raft-kv-store/pkg/raft"
+	"raft-kv-store/pkg/transport"
+)
+
+type testCluster struct {
+	t       *testing.T
+	n       int
+	net     *transport.SimNet
+	nodes   []*raft.Raft
+	applyCh []chan raft.ApplyMsg
+	peerIDs []int
+}
+
+func newTestCluster(t *testing.T, n int, seed int64) *testCluster {
+	t.Helper()
+	net := transport.NewSimNet(seed)
+	peerIDs := make([]int, n)
+	for i := 0; i < n; i++ {
+		peerIDs[i] = i
+	}
+	nodes := make([]*raft.Raft, n)
+	applyCh := make([]chan raft.ApplyMsg, n)
+	for i := 0; i < n; i++ {
+		ch := make(chan raft.ApplyMsg, 256)
+		applyCh[i] = ch
+		rf := raft.NewRaft(raft.Config{
+			ID:        i,
+			Peers:     peerIDs,
+			Transport: net.Client(i),
+			ApplyCh:   ch,
+			RandSeed:  seed + int64(i+1)*997,
+		})
+		nodes[i] = rf
+		net.Register(i, rf)
+	}
+	tc := &testCluster{
+		t:       t,
+		n:       n,
+		net:     net,
+		nodes:   nodes,
+		applyCh: applyCh,
+		peerIDs: peerIDs,
+	}
+	t.Cleanup(tc.shutdown)
+	return tc
+}
+
+func (tc *testCluster) shutdown() {
+	for i, rf := range tc.nodes {
+		if rf != nil {
+			tc.net.Unregister(i)
+			rf.Kill()
+			tc.nodes[i] = nil
+		}
+	}
+}
+
+// checkOneLeader waits up to timeout for exactly one leader in the highest term
+// among the specified node IDs (or all nodes if none specified).
+func (tc *testCluster) checkOneLeader(timeout time.Duration) (int, int) {
+	tc.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		leadersByTerm := make(map[int][]int)
+		for i, rf := range tc.nodes {
+			if rf == nil {
+				continue
+			}
+			term, isLeader := rf.GetState()
+			if isLeader {
+				leadersByTerm[term] = append(leadersByTerm[term], i)
+			}
+		}
+		lastTermWithLeader := -1
+		for term, leaders := range leadersByTerm {
+			if len(leaders) > 1 {
+				tc.t.Fatalf("safety violation: term %d has multiple leaders %v", term, leaders)
+			}
+			if term > lastTermWithLeader {
+				lastTermWithLeader = term
+			}
+		}
+		if lastTermWithLeader != -1 {
+			return leadersByTerm[lastTermWithLeader][0], lastTermWithLeader
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	tc.t.Fatalf("expected one leader within %v, found none", timeout)
+	return -1, -1
+}
+
+func (tc *testCluster) checkNoLeader(duration time.Duration, ids []int) {
+	tc.t.Helper()
+	deadline := time.Now().Add(duration)
+	for time.Now().Before(deadline) {
+		for _, id := range ids {
+			if tc.nodes[id] == nil {
+				continue
+			}
+			if term, isLeader := tc.nodes[id].GetState(); isLeader {
+				tc.t.Fatalf("unexpected leader S=%d in term %d among %v", id, term, ids)
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func TestElectionInitial(t *testing.T) {
+	tc := newTestCluster(t, 5, 101)
+	leader, term := tc.checkOneLeader(3 * time.Second)
+	t.Logf("initial leader: S=%d term=%d", leader, term)
+
+	// Confirm stability for two election timeouts.
+	time.Sleep(1 * time.Second)
+	leader2, term2 := tc.checkOneLeader(1 * time.Second)
+	if leader2 != leader || term2 != term {
+		t.Fatalf("leader changed unexpectedly: (%d,T=%d) -> (%d,T=%d)", leader, term, leader2, term2)
+	}
+}
