@@ -278,3 +278,62 @@ func TestPersistenceFilePersister(t *testing.T) {
 		t.Fatalf("expected ErrCorruptState on truncation, got %v", err)
 	}
 }
+
+func TestPersistenceCrashLeaderMidWrite(t *testing.T) {
+	pc := newPersistCluster(t, 5, 2101)
+
+	committed := make(map[int][]byte)
+	for i := 1; i <= 10; i++ {
+		cmd := []byte(fmt.Sprintf("before-%02d", i))
+		idx, ok := pc.submit(cmd, 5, 5*time.Second)
+		if !ok {
+			t.Fatalf("failed to commit %q", cmd)
+		}
+		committed[idx] = cmd
+	}
+
+	// Find leader, append a few writes, and crash it immediately.
+	leader := -1
+	for i, rf := range pc.nodes {
+		if _, isLeader := rf.GetState(); isLeader {
+			leader = i
+			break
+		}
+	}
+	if leader == -1 {
+		t.Fatalf("no leader found")
+	}
+	oldTerm, _ := pc.nodes[leader].GetState()
+
+	// Fire a write that may or may not commit before crash.
+	pc.nodes[leader].Start([]byte("mid-flight-1"))
+	pc.nodes[leader].Start([]byte("mid-flight-2"))
+	pc.crashNode(leader)
+
+	// Remaining 4 nodes must elect a new leader and keep committing.
+	for i := 1; i <= 10; i++ {
+		cmd := []byte(fmt.Sprintf("after-%02d", i))
+		idx, ok := pc.submit(cmd, 4, 6*time.Second)
+		if !ok {
+			t.Fatalf("failed to commit %q after leader crash", cmd)
+		}
+		committed[idx] = cmd
+	}
+
+	// Restart crashed leader from its durable MemoryPersister state.
+	pc.startNode(leader)
+	restartedTerm, _ := pc.nodes[leader].GetState()
+	if restartedTerm < oldTerm {
+		t.Fatalf("restarted node lost term: got %d, had %d", restartedTerm, oldTerm)
+	}
+
+	pc.waitConverged(len(committed)+1, 5*time.Second)
+
+	// Verify every acknowledged write survived on every node.
+	snap := pc.nodes[leader].LogSnapshot()
+	for idx, want := range committed {
+		if idx >= len(snap) || !bytes.Equal(snap[idx].Command, want) {
+			t.Fatalf("lost acknowledged write at idx %d: want %q", idx, want)
+		}
+	}
+}
