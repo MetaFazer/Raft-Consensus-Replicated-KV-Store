@@ -32,3 +32,23 @@ type RequestVoteReply struct {
 	Term        int
 	VoteGranted bool
 }
+
+// AppendEntriesArgs holds the arguments for the AppendEntries RPC (Figure 2).
+type AppendEntriesArgs struct {
+	Term         int
+	LeaderID     int
+	PrevLogIndex int
+	PrevLogTerm  int
+	Entries      []LogEntry
+	LeaderCommit int
+}
+
+// AppendEntriesReply holds the reply for the AppendEntries RPC (Figure 2),
+// including fast log backup hints (XTerm, XIndex, XLen).
+type AppendEntriesReply struct {
+	Term    int
+	Success bool
+	XTerm   int // Term of the conflicting entry, or -1 if follower's log is too short
+	XIndex  int // First index of XTerm in follower's log (valid when XTerm != -1)
+	XLen    int // Total length of follower's log (including sentinel at index 0)
+}
