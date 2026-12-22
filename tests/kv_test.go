@@ -230,3 +230,80 @@ func TestKVBasicAndRedirects(t *testing.T) {
 		t.Fatalf("Get(hello) after delete = (%q, %v, %v), want not found", val, found, err)
 	}
 }
+
+func TestKVDeduplication(t *testing.T) {
+	kc := newKVCluster(t, 5, 3202)
+	leader := kc.waitLeader(3 * time.Second)
+	cli := kc.makeClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dupCmd := kv.Command{
+		Type:     kv.OpPut,
+		Key:      "balance",
+		Value:    "100",
+		ClientID: 999,
+		SeqNum:   1,
+	}
+	// First apply via leader.
+	if res := kc.servers[leader].Execute(ctx, dupCmd); res.Err != kv.ErrOK {
+		t.Fatalf("first Execute failed: %+v", res)
+	}
+	// Another client updates key to "200".
+	if err := cli.Put(ctx, "balance", "200"); err != nil {
+		t.Fatalf("second client Put failed: %v", err)
+	}
+	// Replay exact same (ClientID=999, SeqNum=1) twice -> must NOT revert "balance" to "100".
+	for attempt := 0; attempt < 2; attempt++ {
+		if res := kc.servers[leader].Execute(ctx, dupCmd); res.Err != kv.ErrOK {
+			t.Fatalf("duplicate Execute attempt %d failed: %+v", attempt, res)
+		}
+	}
+	val, found, err := cli.Get(ctx, "balance")
+	if err != nil || !found || val != "200" {
+		t.Fatalf("deduplication failed: Get(balance) = (%q, %v, %v), want (200, true, nil)", val, found, err)
+	}
+}
+
+func TestKVPartitionAndLeaderKill(t *testing.T) {
+	kc := newKVCluster(t, 5, 3303)
+	cli := kc.makeClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := cli.Put(ctx, "durable", "v1"); err != nil {
+		t.Fatalf("initial Put failed: %v", err)
+	}
+
+	leader := kc.waitLeader(3 * time.Second)
+
+	// Kill leader concurrently while client executes a write.
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- cli.Put(ctx, "durable", "v2")
+	}()
+	time.Sleep(10 * time.Millisecond)
+	kc.crashNode(leader)
+
+	if err := <-doneCh; err != nil {
+		t.Fatalf("Put during leader kill failed: %v", err)
+	}
+
+	// Read from a second independent client.
+	cli2 := kc.makeClient()
+	val, found, err := cli2.Get(ctx, "durable")
+	if err != nil || !found || val != "v2" {
+		t.Fatalf("Get after leader kill = (%q, %v, %v), want (v2, true, nil)", val, found, err)
+	}
+
+	// Restart killed leader and verify its state machine converges to "v2".
+	kc.startNode(leader)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := kc.servers[leader].StateSnapshot(); snap["durable"] == "v2" {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("restarted node %d state machine did not converge to durable=v2", leader)
+}
