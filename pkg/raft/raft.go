@@ -347,6 +347,7 @@ func (rf *Raft) resetElectionTimerLocked() {
 }
 
 func (rf *Raft) stepDownLocked(term int) bool {
+	wasLeader := rf.state == Leader
 	changed := false
 	if term > rf.currentTerm {
 		rf.currentTerm = term
@@ -355,6 +356,11 @@ func (rf *Raft) stepDownLocked(term int) bool {
 		changed = true
 	}
 	rf.state = Follower
+	// Prevent a deposed leader whose election timer expired while isolated
+	// from immediately starting a disruptive election on the next ticker tick.
+	if wasLeader {
+		rf.resetElectionTimerLocked()
+	}
 	return changed
 }
 
