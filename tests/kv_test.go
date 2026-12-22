@@ -307,3 +307,111 @@ func TestKVPartitionAndLeaderKill(t *testing.T) {
 	}
 	t.Fatalf("restarted node %d state machine did not converge to durable=v2", leader)
 }
+
+func TestKVLinearizabilityPorcupine(t *testing.T) {
+	kc := newKVCluster(t, 5, 3404)
+	kc.net.SetDropProb(0.10)
+	kc.net.SetDelay(0, 15*time.Millisecond)
+
+	const numClients = 8
+	const opsPerClient = 15
+	keys := []string{"a", "b"}
+
+	t0 := time.Now()
+	var histMu sync.Mutex
+	var history []porcupine.Operation
+
+	stopChaos := make(chan struct{})
+	var chaosWG sync.WaitGroup
+	chaosWG.Add(1)
+	go func() {
+		defer chaosWG.Done()
+		rng := rand.New(rand.NewSource(3404))
+		for {
+			select {
+			case <-stopChaos:
+				return
+			case <-time.After(700 * time.Millisecond):
+				victim := rng.Intn(kc.n)
+				kc.crashNode(victim)
+				select {
+				case <-stopChaos:
+					kc.startNode(victim)
+					return
+				case <-time.After(250 * time.Millisecond):
+					kc.startNode(victim)
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for cid := 0; cid < numClients; cid++ {
+		wg.Add(1)
+		go func(clientIdx int) {
+			defer wg.Done()
+			cli := kc.makeClient()
+			rng := rand.New(rand.NewSource(3404 + int64(clientIdx+1)*73))
+			for step := 0; step < opsPerClient; step++ {
+				key := keys[rng.Intn(len(keys))]
+				roll := rng.Intn(10)
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+
+				var in kvInput
+				var out kvOutput
+				callTime := time.Since(t0).Nanoseconds()
+				var err error
+
+				switch {
+				case roll < 4:
+					in = kvInput{op: kv.OpGet, key: key}
+					out.value, out.found, err = cli.Get(ctx, key)
+				case roll < 8:
+					val := fmt.Sprintf("c%d-s%d", clientIdx, step)
+					in = kvInput{op: kv.OpPut, key: key, value: val}
+					err = cli.Put(ctx, key, val)
+				default:
+					in = kvInput{op: kv.OpDelete, key: key}
+					err = cli.Delete(ctx, key)
+				}
+				returnTime := time.Since(t0).Nanoseconds()
+				cancel()
+
+				if err != nil {
+					t.Errorf("client %d step %d (%s %s) failed: %v", clientIdx, step, in.op, in.key, err)
+					return
+				}
+
+				histMu.Lock()
+				history = append(history, porcupine.Operation{
+					ClientId: clientIdx,
+					Input:    in,
+					Output:   out,
+					Call:     callTime,
+					Return:   returnTime,
+				})
+				histMu.Unlock()
+			}
+		}(cid)
+	}
+
+	wg.Wait()
+	close(stopChaos)
+	chaosWG.Wait()
+
+	// Heal for final visibility check (not strictly needed for CheckOperations).
+	kc.net.SetDropProb(0)
+	kc.net.SetDelay(0, 0)
+	kc.net.Heal()
+
+	t.Logf("verifying linearizability of %d operations across %d concurrent clients", len(history), numClients)
+	res, info := porcupine.CheckOperationsVerbose(kvModel, history, 10*time.Second)
+	if res == porcupine.Illegal {
+		_ = info
+		t.Fatalf("linearizability violation detected by porcupine across %d ops", len(history))
+	}
+	if res == porcupine.Unknown {
+		t.Fatalf("porcupine linearizability check timed out (Unknown)")
+	}
+	t.Logf("porcupine result: %s (%d ops verified linearizable)", res, len(history))
+}
