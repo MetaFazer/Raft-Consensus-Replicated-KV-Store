@@ -1,0 +1,73 @@
+{
+  "timestamp": "2026-12-22T15:15:11Z",
+  "failover_5node_simnet": {
+    "trials": 20,
+    "p50_ms": 346.99,
+    "p95_ms": 468.2,
+    "p99_ms": 469.02,
+    "max_ms": 469.02,
+    "mean_ms": 377.32
+  },
+  "write_latency_and_throughput": {
+    "http_fsync_3node": {
+      "trials": 60,
+      "p50_ms": 7.99,
+      "p95_ms": 10.36,
+      "p99_ms": 12.37,
+      "max_ms": 12.37,
+      "mean_ms": 7.87,
+      "ops_per_sec": 127.08
+    },
+    "http_fsync_5node": {
+      "trials": 60,
+      "p50_ms": 10.32,
+      "p95_ms": 14.35,
+      "p99_ms": 68.26,
+      "max_ms": 68.26,
+      "mean_ms": 11.31,
+      "ops_per_sec": 88.38
+    },
+    "simnet_3node_0ms": {
+      "trials": 200,
+      "p50_ms": 0,
+      "p95_ms": 0.57,
+      "p99_ms": 1.1,
+      "max_ms": 1.21,
+      "mean_ms": 0.17,
+      "ops_per_sec": 5842.79
+    },
+    "simnet_3node_10ms_rtt": {
+      "trials": 100,
+      "p50_ms": 11.35,
+      "p95_ms": 12.08,
+      "p99_ms": 12.76,
+      "max_ms": 13.01,
+      "mean_ms": 11.35,
+      "ops_per_sec": 88.07
+    },
+    "simnet_5node_0ms": {
+      "trials": 200,
+      "p50_ms": 0,
+      "p95_ms": 0.58,
+      "p99_ms": 1.05,
+      "max_ms": 1.12,
+      "mean_ms": 0.27,
+      "ops_per_sec": 3681.52
+    },
+    "simnet_5node_10ms_rtt": {
+      "trials": 100,
+      "p50_ms": 11.09,
+      "p95_ms": 11.77,
+      "p99_ms": 12.03,
+      "max_ms": 12.78,
+      "mean_ms": 11.13,
+      "ops_per_sec": 89.82
+    }
+  },
+  "fast_backup_500_entries": {
+    "entries_lagging": 500,
+    "fast_backup_rpcs": 3,
+    "naive_rpcs": 501,
+    "speedup_factor": 167
+  }
+}
