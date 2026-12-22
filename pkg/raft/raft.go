@@ -373,3 +373,40 @@ func (rf *Raft) isCandidateUpToDateLocked(lastLogIndex, lastLogTerm int) bool {
 	}
 	return lastLogIndex >= localIdx
 }
+
+// RequestVote handles incoming RequestVote RPCs (Figure 2), persisting any
+// change to currentTerm or votedFor before returning the reply.
+func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
+	var pending pendingPersist
+
+	rf.mu.Lock()
+	reply.VoteGranted = false
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		return
+	}
+
+	dirty := false
+	if args.Term > rf.currentTerm {
+		dirty = rf.stepDownLocked(args.Term) || dirty
+	}
+
+	reply.Term = rf.currentTerm
+	if (rf.votedFor == -1 || rf.votedFor == args.CandidateID) &&
+		rf.isCandidateUpToDateLocked(args.LastLogIndex, args.LastLogTerm) {
+		if rf.votedFor != args.CandidateID {
+			rf.votedFor = args.CandidateID
+			dirty = true
+		}
+		rf.resetElectionTimerLocked()
+		reply.VoteGranted = true
+		debugLog(rf.currentTerm, rf.id, rf.state.String(), "granted vote to S=%d", args.CandidateID)
+	}
+	if dirty {
+		pending = rf.snapshotPersistLocked()
+	}
+	rf.mu.Unlock()
+
+	rf.flushPersist(pending)
+}
