@@ -18,3 +18,17 @@ type ApplyMsg struct {
 	CommandIndex int
 	CommandTerm  int
 }
+
+// RequestVoteArgs holds the arguments for the RequestVote RPC (Figure 2).
+type RequestVoteArgs struct {
+	Term         int
+	CandidateID  int
+	LastLogIndex int
+	LastLogTerm  int
+}
+
+// RequestVoteReply holds the reply for the RequestVote RPC (Figure 2).
+type RequestVoteReply struct {
+	Term        int
+	VoteGranted bool
+}
