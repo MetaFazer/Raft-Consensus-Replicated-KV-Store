@@ -83,3 +83,119 @@ func (m *MemoryPersister) Size() int {
 	defer m.mu.Unlock()
 	return len(m.data)
 }
+
+const (
+	stateFileName    = "raft_state.json"
+	stateFileVersion = 1
+)
+
+type fileStateEnvelope struct {
+	Version  int    `json:"version"`
+	Checksum uint32 `json:"checksum"`
+	Payload  []byte `json:"payload"`
+}
+
+// FilePersister durably writes Raft state using temp file + fsync + close + atomic rename,
+// protected with a version header and CRC32 IEEE checksum.
+type FilePersister struct {
+	mu   sync.Mutex
+	dir  string
+	path string
+}
+
+// NewFilePersister returns a FilePersister rooted at dir.
+func NewFilePersister(dir string) (*FilePersister, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("raft: create data dir: %w", err)
+	}
+	return &FilePersister{
+		dir:  dir,
+		path: filepath.Join(dir, stateFileName),
+	}, nil
+}
+
+// Path returns the full path of the durable state file.
+func (p *FilePersister) Path() string {
+	return p.path
+}
+
+// SaveState writes data to a temporary file in the same directory, calls fsync,
+// closes the handle (required on Windows before rename), and atomically renames it.
+func (p *FilePersister) SaveState(data []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if err := os.MkdirAll(p.dir, 0o755); err != nil {
+		return fmt.Errorf("raft: ensure data dir: %w", err)
+	}
+
+	env := fileStateEnvelope{
+		Version:  stateFileVersion,
+		Checksum: crc32.ChecksumIEEE(data),
+		Payload:  data,
+	}
+	encoded, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("raft: marshal state envelope: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(p.dir, "raft_state_*.tmp")
+	if err != nil {
+		return fmt.Errorf("raft: create temp state file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("raft: write temp state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("raft: fsync temp state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("raft: close temp state file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, p.path); err != nil {
+		return fmt.Errorf("raft: atomic rename state file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// LoadState reads and validates the persisted state file.
+// Returns (nil, nil) if the state file does not exist yet.
+func (p *FilePersister) LoadState() ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	raw, err := os.ReadFile(p.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("raft: read state file: %w", err)
+	}
+
+	var env fileStateEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("%w: invalid envelope JSON: %v", ErrCorruptState, err)
+	}
+	if env.Version != stateFileVersion {
+		return nil, fmt.Errorf("%w: unsupported version %d", ErrCorruptState, env.Version)
+	}
+	if got := crc32.ChecksumIEEE(env.Payload); got != env.Checksum {
+		return nil, fmt.Errorf("%w: checksum mismatch (got %08x, want %08x)", ErrCorruptState, got, env.Checksum)
+	}
+
+	out := make([]byte, len(env.Payload))
+	copy(out, env.Payload)
+	return out, nil
+}
