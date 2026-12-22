@@ -123,3 +123,60 @@ func TestElectionInitial(t *testing.T) {
 		t.Fatalf("leader changed unexpectedly: (%d,T=%d) -> (%d,T=%d)", leader, term, leader2, term2)
 	}
 }
+
+func TestElectionReElectionAfterDisconnect(t *testing.T) {
+	tc := newTestCluster(t, 5, 202)
+	leader1, term1 := tc.checkOneLeader(3 * time.Second)
+
+	tc.net.Disconnect(leader1)
+
+	deadline := time.Now().Add(3 * time.Second)
+	var leader2, term2 int
+	for time.Now().Before(deadline) {
+		leaders := make(map[int][]int)
+		for i, rf := range tc.nodes {
+			if i == leader1 {
+				continue
+			}
+			term, isLeader := rf.GetState()
+			if isLeader {
+				leaders[term] = append(leaders[term], i)
+			}
+		}
+		maxTerm := -1
+		for tm, ls := range leaders {
+			if len(ls) > 1 {
+				t.Fatalf("multiple leaders %v in term %d", ls, tm)
+			}
+			if tm > maxTerm {
+				maxTerm = tm
+			}
+		}
+		if maxTerm > term1 {
+			leader2 = leaders[maxTerm][0]
+			term2 = maxTerm
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if term2 <= term1 || leader2 == leader1 {
+		t.Fatalf("expected new leader with term > %d, got S=%d term=%d", term1, leader2, term2)
+	}
+
+	// Reconnect old leader; it must step down to follower and adopt >= term2.
+	tc.net.Reconnect(leader1)
+	time.Sleep(400 * time.Millisecond)
+
+	oldTerm, oldIsLeader := tc.nodes[leader1].GetState()
+	if oldIsLeader {
+		t.Fatalf("reconnected old leader S=%d failed to step down", leader1)
+	}
+	if oldTerm < term2 {
+		t.Fatalf("reconnected old leader term %d < new term %d", oldTerm, term2)
+	}
+
+	finalLeader, _ := tc.checkOneLeader(2 * time.Second)
+	if finalLeader != leader2 {
+		t.Logf("note: leadership moved from %d to %d after reconnect", leader2, finalLeader)
+	}
+}
