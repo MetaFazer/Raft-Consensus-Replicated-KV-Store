@@ -259,3 +259,134 @@ func TestReplicationConflictOverwrite(t *testing.T) {
 		}
 	}
 }
+
+func TestReplicationMinorityCannotCommit(t *testing.T) {
+	tc := newTestCluster(t, 5, 1404)
+	lc := newLogCollector(tc)
+	leader, _ := tc.checkOneLeader(3 * time.Second)
+
+	// Commit one entry cleanly first.
+	submitAndWait(t, tc, lc, []byte("initial"), 5, 4*time.Second)
+
+	// Partition into minority of 2 (including leader) and majority of 3.
+	partner := (leader + 1) % tc.n
+	minority := []int{leader, partner}
+	majority := make([]int, 0, 3)
+	for i := 0; i < 5; i++ {
+		if i != leader && i != partner {
+			majority = append(majority, i)
+		}
+	}
+	tc.net.Partition([][]int{minority, majority})
+
+	// Submit writes to the minority leader.
+	for i := 1; i <= 4; i++ {
+		idx, _, ok := tc.nodes[leader].Start([]byte(fmt.Sprintf("minority-%d", i)))
+		if !ok {
+			t.Fatalf("expected minority leader to still believe it is leader right after partition")
+		}
+		if idx != 1+i {
+			t.Fatalf("expected minority idx %d, got %d", 1+i, idx)
+		}
+	}
+
+	// Even with 2 of 5 nodes agreeing, nothing above index 1 may commit.
+	time.Sleep(800 * time.Millisecond)
+	for _, id := range minority {
+		if max := lc.maxIndex(id); max > 1 {
+			t.Fatalf("minority node %d prematurely committed up to index %d", id, max)
+		}
+	}
+
+	// Majority must still be able to commit new entries.
+	submitAndWaitOn(t, tc, lc, majority, []byte("majority-ok"), 3, 5*time.Second)
+
+	// Heal -> minority adopts majority-ok and overwrites minority-* entries.
+	tc.net.Heal()
+	waitLogsIdentical(t, tc, 3, 4*time.Second)
+	for _, id := range minority {
+		got, ok := lc.hasEntry(id, 2)
+		if !ok || !bytes.Equal(got, []byte("majority-ok")) {
+			t.Fatalf("minority node %d idx 2 = %q (ok=%v), want majority-ok", id, got, ok)
+		}
+	}
+}
+
+func TestReplicationFastBackup(t *testing.T) {
+	tc := newTestCluster(t, 5, 1505)
+	lc := newLogCollector(tc)
+	leader, _ := tc.checkOneLeader(3 * time.Second)
+
+	// Commit 5 entries first so victim is synced, then isolate victim and push
+	// 500 entries on the majority while victim receives conflicting stale entries
+	// in an older term after re-partitioning -> exercises XTerm/XIndex/XLen backup.
+	for i := 1; i <= 5; i++ {
+		submitAndWait(t, tc, lc, []byte(fmt.Sprintf("seed-%d", i)), 5, 4*time.Second)
+	}
+
+	victim := leader
+	majority := make([]int, 0, 4)
+	for i := 0; i < tc.n; i++ {
+		if i != victim {
+			majority = append(majority, i)
+		}
+	}
+	tc.net.Partition([][]int{{victim}, majority})
+
+	// Push 50 uncommitted conflicting entries onto the isolated old leader.
+	for i := 1; i <= 50; i++ {
+		tc.nodes[victim].Start([]byte(fmt.Sprintf("stale-%04d", i)))
+	}
+
+	// Wait for majority to elect a new leader.
+	time.Sleep(600 * time.Millisecond)
+	var newLeader int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		found := false
+		for _, id := range majority {
+			if _, ok := tc.nodes[id].GetState(); ok {
+				newLeader = id
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Write 500 entries on the majority leader.
+	const totalEntries = 500
+	for i := 1; i <= totalEntries; i++ {
+		cmd := []byte(fmt.Sprintf("bulk-%04d", i))
+		if _, _, ok := tc.nodes[newLeader].Start(cmd); !ok {
+			t.Fatalf("Start failed at i=%d on newLeader %d", i, newLeader)
+		}
+	}
+	lastIdx := 5 + totalEntries
+	lastCmd := []byte(fmt.Sprintf("bulk-%04d", totalEntries))
+	waitEnd := time.Now().Add(8 * time.Second)
+	for time.Now().Before(waitEnd) {
+		if lc.countCommitted(lastIdx, lastCmd) >= 4 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lc.countCommitted(lastIdx, lastCmd) < 4 {
+		t.Fatalf("connected majority did not commit all %d entries in time", totalEntries)
+	}
+
+	// Reset stats and heal; count AppendEntries RPCs sent to victim.
+	tc.net.ResetStats()
+	tc.net.Heal()
+	waitLogsIdentical(t, tc, lastIdx+1, 5*time.Second)
+
+	stats := tc.net.Stats()
+	victimRPCs := stats.ByPeerAppendEntries[victim]
+	t.Logf("fast backup resolved 50 conflicts + caught up %d entries to S=%d using %d AppendEntries RPCs", totalEntries, victim, victimRPCs)
+	if victimRPCs >= 25 {
+		t.Fatalf("expected fast backup to catch up %d entries in <25 RPCs, took %d", totalEntries, victimRPCs)
+	}
+}
