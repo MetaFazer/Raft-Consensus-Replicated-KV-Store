@@ -206,3 +206,91 @@ func registerClientHandlers(mux *http.ServeMux, srv *kv.KVServer, peerURLs map[i
 		}
 	})
 }
+
+func main() {
+	id := flag.Int("id", -1, "unique integer node ID (>= 0)")
+	addr := flag.String("addr", "", "listen address for Raft HTTP RPCs (and client API if --client-addr is empty)")
+	clientAddr := flag.String("client-addr", "", "optional separate listen address for client KV & /status HTTP API")
+	peersFlag := flag.String("peers", "", "comma-separated id=url map of all cluster nodes")
+	dataDir := flag.String("data-dir", "", "directory for durable Raft state persistence")
+	flag.Parse()
+
+	if *id < 0 {
+		log.Fatal("--id must be >= 0")
+	}
+	if *addr == "" {
+		log.Fatal("--addr is required")
+	}
+	if *dataDir == "" {
+		log.Fatal("--data-dir is required")
+	}
+
+	peerURLs, peerIDs, err := parsePeers(*peersFlag)
+	if err != nil {
+		log.Fatalf("invalid --peers: %v", err)
+	}
+
+	persister, err := raft.NewFilePersister(*dataDir)
+	if err != nil {
+		log.Fatalf("init FilePersister: %v", err)
+	}
+
+	httpTr := transport.NewHTTPTransport(peerURLs)
+	srv := kv.NewKVServer(raft.Config{
+		ID:        *id,
+		Peers:     peerIDs,
+		Transport: httpTr,
+		Persister: persister,
+	})
+
+	mainMux := http.NewServeMux()
+	transport.RegisterRaftHandlers(mainMux, srv.Raft())
+
+	var servers []*http.Server
+	if *clientAddr == "" || *clientAddr == *addr {
+		registerClientHandlers(mainMux, srv, peerURLs)
+	} else {
+		clientMux := http.NewServeMux()
+		registerClientHandlers(clientMux, srv, peerURLs)
+		cs := &http.Server{
+			Addr:              *clientAddr,
+			Handler:           clientMux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		servers = append(servers, cs)
+	}
+
+	rs := &http.Server{
+		Addr:              *addr,
+		Handler:           mainMux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	servers = append(servers, rs)
+
+	errCh := make(chan error, len(servers))
+	for _, s := range servers {
+		go func(hs *http.Server) {
+			log.Printf("raftnode S=%d listening on %s", *id, hs.Addr)
+			if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}(s)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case sig := <-sigCh:
+		log.Printf("raftnode S=%d shutting down on signal %v", *id, sig)
+	case err := <-errCh:
+		log.Printf("raftnode S=%d server error: %v", *id, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, s := range servers {
+		_ = s.Shutdown(ctx)
+	}
+	srv.Close()
+}
