@@ -151,3 +151,66 @@ func (s *KVServer) applyLoop() {
 		}
 	}
 }
+
+// Execute proposes cmd through Raft and waits until committed, leadership is lost,
+// or ctx expires.
+func (s *KVServer) Execute(ctx context.Context, cmd Command) OpResult {
+	if s.dead.Load() {
+		return OpResult{Err: ErrShutdown, LeaderHint: -1}
+	}
+	payload, err := EncodeCommand(cmd)
+	if err != nil {
+		return OpResult{Err: ErrTimeout, LeaderHint: s.rf.LeaderID()}
+	}
+
+	idx, term, isLeader := s.rf.Start(payload)
+	if !isLeader {
+		return OpResult{Err: ErrWrongLeader, LeaderHint: s.rf.LeaderID()}
+	}
+
+	ch := make(chan OpResult, 1)
+	s.mu.Lock()
+	if s.dead.Load() {
+		s.mu.Unlock()
+		return OpResult{Err: ErrShutdown, LeaderHint: -1}
+	}
+	// Guard against the entry applying before we registered our waiter.
+	if idx <= s.lastAppliedIdx {
+		if rec, ok := s.recent[idx]; ok {
+			s.mu.Unlock()
+			if rec.term == term {
+				return rec.res
+			}
+			return OpResult{Err: ErrWrongLeader, LeaderHint: s.rf.LeaderID()}
+		}
+		s.mu.Unlock()
+		return OpResult{Err: ErrTimeout, LeaderHint: s.rf.LeaderID()}
+	}
+	s.waiters[idx] = waiter{term: term, ch: ch}
+	s.mu.Unlock()
+
+	cleanup := func() {
+		s.mu.Lock()
+		if cur, ok := s.waiters[idx]; ok && cur.ch == ch {
+			delete(s.waiters, idx)
+		}
+		s.mu.Unlock()
+	}
+
+	timer := time.NewTimer(DefaultRequestTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		return res
+	case <-ctx.Done():
+		cleanup()
+		return OpResult{Err: ErrTimeout, LeaderHint: s.rf.LeaderID()}
+	case <-timer.C:
+		cleanup()
+		return OpResult{Err: ErrTimeout, LeaderHint: s.rf.LeaderID()}
+	case <-s.done:
+		cleanup()
+		return OpResult{Err: ErrShutdown, LeaderHint: -1}
+	}
+}
