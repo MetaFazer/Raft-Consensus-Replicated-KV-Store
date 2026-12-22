@@ -347,7 +347,6 @@ func (rf *Raft) resetElectionTimerLocked() {
 }
 
 func (rf *Raft) stepDownLocked(term int) bool {
-	wasLeader := rf.state == Leader
 	changed := false
 	if term > rf.currentTerm {
 		rf.currentTerm = term
@@ -356,11 +355,6 @@ func (rf *Raft) stepDownLocked(term int) bool {
 		changed = true
 	}
 	rf.state = Follower
-	// Prevent a deposed leader whose election timer expired while isolated
-	// from immediately starting a disruptive election on the next ticker tick.
-	if wasLeader {
-		rf.resetElectionTimerLocked()
-	}
 	return changed
 }
 
@@ -409,4 +403,213 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Unlock()
 
 	rf.flushPersist(pending)
+}
+
+// AppendEntries handles incoming AppendEntries RPCs (Figure 2) with
+// conflict-only truncation, fast log backup hints, and persist-before-reply.
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	var pending pendingPersist
+
+	rf.mu.Lock()
+	reply.Success = false
+	reply.XTerm = -1
+	reply.XIndex = -1
+	reply.XLen = len(rf.log)
+
+	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		return
+	}
+
+	dirty := false
+	if args.Term > rf.currentTerm {
+		dirty = rf.stepDownLocked(args.Term) || dirty
+	} else if rf.state != Follower {
+		// Discovered current-term leader while Candidate.
+		rf.state = Follower
+	}
+
+	rf.leaderID = args.LeaderID
+	rf.resetElectionTimerLocked()
+	reply.Term = rf.currentTerm
+
+	// Log consistency check at PrevLogIndex / PrevLogTerm.
+	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(rf.log) {
+		reply.XTerm = -1
+		reply.XIndex = -1
+		reply.XLen = len(rf.log)
+		if dirty {
+			pending = rf.snapshotPersistLocked()
+		}
+		rf.mu.Unlock()
+		rf.flushPersist(pending)
+		return
+	}
+	if rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		xTerm := rf.log[args.PrevLogIndex].Term
+		xIndex := args.PrevLogIndex
+		for xIndex > 1 && rf.log[xIndex-1].Term == xTerm {
+			xIndex--
+		}
+		reply.XTerm = xTerm
+		reply.XIndex = xIndex
+		reply.XLen = len(rf.log)
+		if dirty {
+			pending = rf.snapshotPersistLocked()
+		}
+		rf.mu.Unlock()
+		rf.flushPersist(pending)
+		return
+	}
+
+	// Truncate ONLY conflicting entries so delayed/reordered RPCs never erase
+	// a matching suffix already appended by a newer AppendEntries RPC.
+	for i, entry := range args.Entries {
+		idx := args.PrevLogIndex + 1 + i
+		if idx < len(rf.log) {
+			if rf.log[idx].Term != entry.Term {
+				rf.log = rf.log[:idx]
+				e := cloneEntry(entry)
+				e.Index = idx
+				rf.log = append(rf.log, e)
+				dirty = true
+			}
+		} else {
+			e := cloneEntry(entry)
+			e.Index = idx
+			rf.log = append(rf.log, e)
+			dirty = true
+		}
+	}
+
+	// Figure 2 rule 5: advance commitIndex bounded by index of last new entry.
+	lastNewIdx := args.PrevLogIndex + len(args.Entries)
+	shouldSignal := false
+	if args.LeaderCommit > rf.commitIndex {
+		newCommit := args.LeaderCommit
+		if lastNewIdx < newCommit {
+			newCommit = lastNewIdx
+		}
+		if newCommit > rf.commitIndex {
+			rf.commitIndex = newCommit
+			shouldSignal = true
+		}
+	}
+
+	if dirty {
+		pending = rf.snapshotPersistLocked()
+	}
+	reply.Success = true
+	rf.mu.Unlock()
+
+	// Persist BEFORE sending reply (and before waking applier on newly committed entries).
+	rf.flushPersist(pending)
+
+	if shouldSignal {
+		rf.mu.Lock()
+		rf.applyCond.Signal()
+		rf.mu.Unlock()
+	}
+}
+
+func (rf *Raft) ticker() {
+	defer rf.wg.Done()
+	for !rf.killed() {
+		var pending pendingPersist
+		var electionTerm, lastIdx, lastTerm, needed int
+		var peers []int
+		startElec := false
+
+		rf.mu.Lock()
+		if rf.state != Leader && time.Since(rf.electionReset) >= rf.electionTimeout {
+			rf.currentTerm++
+			rf.state = Candidate
+			rf.votedFor = rf.id
+			rf.leaderID = -1
+			rf.resetElectionTimerLocked()
+
+			electionTerm = rf.currentTerm
+			lastIdx, lastTerm = rf.lastLogLocked()
+			peers = append([]int(nil), rf.peers...)
+			needed = rf.allPeers/2 + 1
+			pending = rf.snapshotPersistLocked()
+			startElec = true
+			debugLog(electionTerm, rf.id, rf.state.String(), "starting election (need %d votes, last=%d@%d)", needed, lastIdx, lastTerm)
+		}
+		rf.mu.Unlock()
+
+		if startElec {
+			// Persist incremented term and self-vote before sending RequestVote RPCs.
+			rf.flushPersist(pending)
+			rf.dispatchElection(electionTerm, lastIdx, lastTerm, peers, needed)
+		}
+
+		select {
+		case <-rf.ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func (rf *Raft) dispatchElection(term, lastIdx, lastTerm int, peers []int, needed int) {
+	if needed == 1 {
+		rf.mu.Lock()
+		if !rf.killed() && rf.state == Candidate && rf.currentTerm == term {
+			rf.becomeLeaderLocked()
+		}
+		rf.mu.Unlock()
+		return
+	}
+
+	var votes atomic.Int64
+	votes.Store(1) // vote for self
+
+	for _, peer := range peers {
+		args := &RequestVoteArgs{
+			Term:         term,
+			CandidateID:  rf.id,
+			LastLogIndex: lastIdx,
+			LastLogTerm:  lastTerm,
+		}
+		rf.wg.Add(1)
+		go func(p int, req *RequestVoteArgs) {
+			defer rf.wg.Done()
+			ctx, cancel := context.WithTimeout(rf.ctx, RPCTimeout)
+			defer cancel()
+
+			var reply RequestVoteReply
+			ok := rf.transport.SendRequestVote(ctx, p, req, &reply)
+			if !ok {
+				return
+			}
+
+			var pending pendingPersist
+			rf.mu.Lock()
+			if rf.killed() {
+				rf.mu.Unlock()
+				return
+			}
+			if reply.Term > rf.currentTerm {
+				if rf.stepDownLocked(reply.Term) {
+					pending = rf.snapshotPersistLocked()
+				}
+				rf.mu.Unlock()
+				rf.flushPersist(pending)
+				return
+			}
+			// Stale reply protection.
+			if rf.state != Candidate || rf.currentTerm != req.Term {
+				rf.mu.Unlock()
+				return
+			}
+			if reply.VoteGranted {
+				if int(votes.Add(1)) >= needed {
+					rf.becomeLeaderLocked()
+				}
+			}
+			rf.mu.Unlock()
+		}(peer, args)
+	}
 }
